@@ -1,0 +1,195 @@
+name: Build Inyeonsai
+on:
+  push:
+    paths:
+      - '**.[zZ][iI][pP]'
+permissions:
+  contents: read
+jobs:
+  find_zip:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.detect.outputs.matrix }}
+      has_zip: ${{ steps.detect.outputs.has_zip }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Find uploaded ZIP files
+        id: detect
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, json, subprocess
+          from pathlib import Path
+          before, after = os.environ['BEFORE'], os.environ['AFTER']
+          if not before or before == '0' * 40:
+              before = subprocess.check_output(['git','hash-object','-w','-t','tree','--stdin'],input=b'').decode().strip()
+          changed = subprocess.check_output(['git','diff','--name-only','-z','--no-renames','--diff-filter=AMT',before,after])
+          archives = sorted(p for p in map(os.fsdecode, changed.split(b'\0')) if p.lower().endswith('.zip') and Path(p).is_file())
+          matrix = {'include':[{'archive':p,'suffix':'' if len(archives)==1 else f'-{i+1}'} for i,p in enumerate(archives)]}
+          with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as out:
+              out.write('matrix='+json.dumps(matrix)+'\n')
+              out.write('has_zip='+str(bool(archives)).lower()+'\n')
+          print('Detected ZIP files:',archives)
+          PY
+  android:
+    needs: find_zip
+    if: needs.find_zip.outputs.has_zip == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.find_zip.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Unpack uploaded ZIP
+        env:
+          PROJECT_ZIP: ${{ matrix.archive }}
+        run: |
+          echo "Building from: $PROJECT_ZIP"
+          mkdir -p source
+          unzip -q "./$PROJECT_ZIP" -d source
+          test -f source/tools/prepare.py
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+          pub-cache: true
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/inyeonsai-fonts
+          key: inyeonsai-fonts-v2-${{ hashFiles('source/tools/fetch_fonts.py') }}
+      - name: Prepare runner
+        run: python3 source/tools/prepare.py app
+      - name: Install dependencies
+        working-directory: app
+        run: flutter pub get
+      - name: Check and test
+        working-directory: app
+        run: |
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter test
+      - name: Create or restore Inyeonsai signing key
+        env:
+          INYEONSAI_ANDROID_KEYSTORE_B64: ${{ secrets.INYEONSAI_ANDROID_KEYSTORE_B64 }}
+        run: |
+          mkdir -p "$HOME/.android" signing-backup
+          if [ -n "$INYEONSAI_ANDROID_KEYSTORE_B64" ]; then
+            printf '%s' "$INYEONSAI_ANDROID_KEYSTORE_B64" | base64 --decode > "$HOME/.android/debug.keystore"
+          else
+            rm -f "$HOME/.android/debug.keystore"
+            keytool -genkeypair -v -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Inyeonsai,O=Personal,C=KR'
+            base64 -w0 "$HOME/.android/debug.keystore" > signing-backup/INYEONSAI_ANDROID_KEYSTORE_B64.txt
+          fi
+      - name: Build APK
+        working-directory: app
+        run: flutter build apk --release --no-pub
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Android-APK${{ matrix.suffix }}
+          path: app/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Android-signing-key-PRIVATE${{ matrix.suffix }}
+          path: signing-backup/INYEONSAI_ANDROID_KEYSTORE_B64.txt
+          if-no-files-found: ignore
+          retention-days: 7
+  windows:
+    needs: find_zip
+    if: needs.find_zip.outputs.has_zip == 'true'
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.find_zip.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Unpack uploaded ZIP
+        shell: pwsh
+        env:
+          PROJECT_ZIP: ${{ matrix.archive }}
+        run: |
+          Write-Host "Building from: $env:PROJECT_ZIP"
+          Expand-Archive -LiteralPath $env:PROJECT_ZIP -DestinationPath source -Force
+          if (!(Test-Path source/tools/prepare.py)) { throw 'Invalid project ZIP: tools/prepare.py not found' }
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+          pub-cache: true
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/inyeonsai-fonts
+          key: inyeonsai-fonts-v2-${{ hashFiles('source/tools/fetch_fonts.py') }}
+      - name: Prepare runner
+        run: python source/tools/prepare.py app
+      - name: Install dependencies
+        working-directory: app
+        run: flutter pub get
+      - name: Build Windows
+        working-directory: app
+        run: flutter build windows --release --no-pub
+      - name: Zip full portable app
+        shell: pwsh
+        run: Compress-Archive -Path app/build/windows/x64/runner/Release/* -DestinationPath Inyeonsai-Windows.zip
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Windows-portable${{ matrix.suffix }}
+          path: Inyeonsai-Windows.zip
+          if-no-files-found: error
+  cleanup:
+    name: Keep latest 5 builds
+    needs: [android, windows]
+    if: ${{ success() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    concurrency:
+      group: diary-artifact-cleanup
+      cancel-in-progress: false
+    steps:
+      - name: Delete old build artifacts
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const keep = 5;
+            const current = await github.rest.actions.getWorkflowRun({owner, repo, run_id: context.runId});
+            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+              owner, repo, workflow_id: current.data.workflow_id, per_page: 100
+            });
+            const builds = [];
+            for (const run of runs.filter(r => r.status === 'completed' || r.id === context.runId)) {
+              const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                owner, repo, run_id: run.id, per_page: 100
+              });
+              const files = artifacts.filter(a => !a.expired && /^(Android-APK|Windows-portable)(-\d+)?$/.test(a.name));
+              if (files.length) builds.push({number: run.run_number, files});
+            }
+            builds.sort((a,b) => b.number-a.number);
+            let deleted = 0, bytes = 0;
+            for (const build of builds.slice(keep)) {
+              for (const a of build.files) {
+                try {
+                  await github.rest.actions.deleteArtifact({owner, repo, artifact_id: a.id});
+                  deleted++; bytes += a.size_in_bytes;
+                  console.log(`Deleted build #${build.number}: ${a.name}`);
+                } catch (e) { if (e.status !== 404) throw e; }
+              }
+            }
+            const kept = builds.slice(0,keep);
+            const keptBytes = kept.reduce((n,b) => n+b.files.reduce((m,a)=>m+a.size_in_bytes,0),0);
+            const mb = n => (n/1024/1024).toFixed(2);
+            await core.summary.addHeading('Inyeonsai build cleanup').addTable([
+              [{data:'Item',header:true},{data:'Result',header:true}],
+              ['Retained builds',String(kept.length)],['Deleted artifacts',String(deleted)],
+              ['Freed storage',`${mb(bytes)} MB`],['Retained storage',`${mb(keptBytes)} MB`]
+            ]).write();
